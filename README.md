@@ -1,4 +1,4 @@
-# XENO AUTO NETWORK BOOSTER v1.1
+# XENO AUTO NETWORK BOOSTER v1.2
 Developer: XENO Technology. Package: com.xeno.networkbooster. Min SDK 30, compile/target SDK 35 (SDK 37 is not available in the CI image yet).
 
 ## What is real
@@ -24,3 +24,10 @@ Note: TCP sysctl tuning helps throughput/latency behaviour on some networks; it 
 - TCP engine: BBR/CUBIC + fq qdisc (when supported), window scaling, buffers, Fast Open, slow-start-after-idle off, MTU probing, SACK, timestamps, rmem/wmem max - only kernel-exposed keys, each read-back VERIFIED, rollback on failure.
 - Ping server choice (Cloudflare/Google/Quad9/AdGuard); before/after ping logged around boost on the same server.
 - Honest limit: tuning cannot create signal/tower bandwidth; judge by before/after speed test on the same server/network.
+
+## v1.2 engine (clear net + game mode)
+- GAME MODE: clear-net check first, then low-latency profile (BBR/fq when supported, tcp_notsent_lowat 65536 to cap queued unsent data and reduce ping spikes, smaller buffers, Fast Open, MTU probing) - verified read-back, rollback on failure. Wi-Fi low-latency lock while game mode is on.
+- CLEAR NET: real DNS resolution check (one.one.one.one, google.com); if resolution is broken it restores Private DNS to Automatic (root, verified) and re-checks - fixes "Failed to retrieve server config" from a broken/off DNS.
+- DNS AUTOMATIC button: Private DNS back to Automatic, bad hostname cleared, original backed up first.
+- Extra engine keys when kernel exposes them: tcp_notsent_lowat, netdev_max_backlog, somaxconn (optional, never force).
+- Honest limit unchanged: no app can create signal/tower bandwidth; weak signal still means high ping.

@@ -47,7 +47,8 @@ public class MainActivity extends Activity {
     String pingHost() { return prefs.getString("ping_host", "1.1.1.1"); }
     String pingName() { for (String[] s : PING_SERVERS) if (s[1].equals(pingHost())) return s[0]; return pingHost(); }
     GraphView graph;
-    Button btnBoost;
+    Button btnBoost, btnGame;
+    android.net.wifi.WifiManager.WifiLock wifiLock;
     final List<LinearLayout> panels = new ArrayList<>();
     long lastRx = -1, lastTx = -1, lastT = 0;
     int tickCount = 0;
@@ -159,6 +160,11 @@ public class MainActivity extends Activity {
         dash.addView(btnBoost);
         tvBoostStatus = tv(prefs.getBoolean("boost_active", false) ? "Boost: ACTIVE" : "Boost: OFF", 15, BLUE, true);
         dash.addView(tvBoostStatus);
+        btnGame = btn(prefs.getBoolean("game_mode", false) && prefs.getBoolean("boost_active", false)
+                ? "■ STOP GAME MODE" : "🎮 GAME MODE (low ping, clear net)", v -> toggleGameMode());
+        btnGame.setTextSize(18);
+        dash.addView(btnGame);
+        dash.addView(btn("🧹 CLEAR NET (DNS fix + check)", v -> runClearNet()));
         LinearLayout honest = card(dash, "HONEST LIMIT");
         honest.addView(tv("Engine TCP/DNS tuning kore - signal ba tower bandwidth banate pare na. "
                 + "Ping 1000ms+ mane network-ei slow (weak signal/congestion). "
@@ -175,6 +181,11 @@ public class MainActivity extends Activity {
         tvDns = tv("Tap DNS TEST…", 14, TXT, false); dnsCard.addView(tvDns);
         boost.addView(btn("▶ DNS TEST", v -> runDnsTest()));
         boost.addView(btn("⚡ APPLY FASTEST DNS (root, verified)", v -> applyFastestDns()));
+        boost.addView(btn("🧹 CLEAR NET (DNS check, broken hole auto-fix)", v -> runClearNet()));
+        boost.addView(btn("⟲ DNS AUTOMATIC (Private DNS restore)", v -> new Thread(() -> {
+            for (String l : RootEngine.dnsAutomatic(this)) log(l);
+            handler.post(() -> Toast.makeText(this, "DNS Automatic", Toast.LENGTH_SHORT).show());
+        }).start()));
         boost.addView(btn("⟲ RESTORE ORIGINAL DNS", v -> new Thread(() -> {
             for (String l : RootEngine.restorePrivateDns(this)) log(l);
             handler.post(() -> Toast.makeText(this, "DNS restored", Toast.LENGTH_SHORT).show());
@@ -352,12 +363,66 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    void runClearNet() {
+        Toast.makeText(this, "Clear net check…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            List<String> lines = RootEngine.clearNet(this);
+            for (String l : lines) log(l);
+            handler.post(() -> Toast.makeText(this, lines.get(lines.size() - 1), Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
+    void toggleGameMode() {
+        boolean on = prefs.getBoolean("game_mode", false) && prefs.getBoolean("boost_active", false);
+        btnGame.setEnabled(false);
+        tvBoostStatus.setText(on ? "Game mode off…" : "Game mode on… (DNS check + low-latency engine)");
+        new Thread(() -> {
+            List<String> lines = new ArrayList<>();
+            if (on) {
+                lines.addAll(RootEngine.restore(this));
+                prefs.edit().putBoolean("game_mode", false).apply();
+                handler.post(this::releaseWifiLock);
+            } else {
+                lines.addAll(RootEngine.clearNet(this));           // clear net first (fixes broken DNS)
+                lines.addAll(RootEngine.applyBoost(this, true));   // low-latency profile, verified
+                handler.post(this::acquireWifiLock);               // Wi-Fi low-latency lock while gaming
+            }
+            for (String l : lines) log(l);
+            handler.post(() -> {
+                boolean now = prefs.getBoolean("game_mode", false) && prefs.getBoolean("boost_active", false);
+                btnGame.setEnabled(true);
+                btnGame.setText(now ? "■ STOP GAME MODE" : "🎮 GAME MODE (low ping, clear net)");
+                btnBoost.setText(prefs.getBoolean("boost_active", false) ? "■ STOP BOOST / RESTORE" : "▶ START BOOST");
+                tvBoostStatus.setText(now ? "GAME MODE ACTIVE (verified)" : "Boost: OFF");
+                measurePing(); refreshTcp();
+            });
+        }).start();
+    }
+
+    void acquireWifiLock() {
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
+                wifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "xeno-game");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+                log("Wi-Fi low-latency lock ON (game mode)");
+            }
+        } catch (Exception e) { log("Wi-Fi lock NOT SUPPORTED: " + e.getMessage()); }
+    }
+    void releaseWifiLock() {
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
+    }
+
     void runRestore() {
         new Thread(() -> {
             List<String> lines = RootEngine.restore(this);
             for (String l : lines) log(l);
             handler.post(() -> {
                 btnBoost.setText("▶ START BOOST");
+                prefs.edit().putBoolean("game_mode", false).apply();
+                releaseWifiLock();
+                btnGame.setText("🎮 GAME MODE (low ping, clear net)");
                 tvBoostStatus.setText("Boost: OFF (restored)");
                 refreshTcp();
             });
@@ -451,6 +516,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         handler.removeCallbacks(tick);
+        releaseWifiLock();
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             if (netCallback != null) cm.unregisterNetworkCallback(netCallback);

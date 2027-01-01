@@ -60,7 +60,10 @@ public class RootEngine {
         "net.ipv4.tcp_timestamps",
         "net.core.rmem_max",
         "net.core.wmem_max",
-        "net.core.default_qdisc"
+        "net.core.default_qdisc",
+        "net.ipv4.tcp_notsent_lowat",
+        "net.core.netdev_max_backlog",
+        "net.core.somaxconn"
     };
 
     public static String diagnostics() {
@@ -93,8 +96,11 @@ public class RootEngine {
 
     private static String orNS(String s) { return s == null || s.isEmpty() ? "NOT SUPPORTED" : s; }
 
-    /** Apply only supported settings; backup first; verify each; rollback all on any failure. Returns log lines. */
-    public static List<String> applyBoost(Context ctx) {
+    public static List<String> applyBoost(Context ctx) { return applyBoost(ctx, false); }
+
+    /** Apply only supported settings; backup first; verify each; rollback all on any failure.
+     *  gameMode = low-latency profile (small notsent queue = less bufferbloat/ping spike). */
+    public static List<String> applyBoost(Context ctx, boolean gameMode) {
         List<String> log = new ArrayList<>();
         if (!hasRoot()) { log.add("Root NOT AVAILABLE - no changes made"); return log; }
         SharedPreferences p = ctx.getSharedPreferences("xeno_booster", Context.MODE_PRIVATE);
@@ -113,8 +119,8 @@ public class RootEngine {
         else log.add("TCP congestion: NOT SUPPORTED (no bbr/cubic listed)");
         if (!sysctl(KEYS[1]).isEmpty()) plan.add(new String[]{KEYS[1], "1"});
         else log.add("Window scaling: NOT SUPPORTED");
-        if (!sysctl(KEYS[2]).isEmpty()) plan.add(new String[]{KEYS[2], "4096 87380 6291456"});
-        if (!sysctl(KEYS[3]).isEmpty()) plan.add(new String[]{KEYS[3], "4096 16384 4194304"});
+        if (!sysctl(KEYS[2]).isEmpty()) plan.add(new String[]{KEYS[2], gameMode ? "4096 87380 4194304" : "4096 87380 6291456"});
+        if (!sysctl(KEYS[3]).isEmpty()) plan.add(new String[]{KEYS[3], gameMode ? "4096 16384 2097152" : "4096 16384 4194304"});
         // v1.1 engine: only keys the kernel actually exposes, each verified by read-back.
         String[][] extra = {
             {KEYS[4], "3"},   // TCP Fast Open client+server: fewer RTTs opening connections
@@ -122,8 +128,11 @@ public class RootEngine {
             {KEYS[6], "1"},   // MTU probing: avoid black-hole stalls on mobile paths
             {KEYS[7], "1"},   // SACK on
             {KEYS[8], "1"},   // timestamps on (RTT measurement)
-            {KEYS[9], "16777216"},
-            {KEYS[10], "16777216"}
+            {KEYS[9], gameMode ? "8388608" : "16777216"},
+            {KEYS[10], gameMode ? "8388608" : "16777216"},
+            {KEYS[12], gameMode ? "65536" : "131072"}, // notsent_lowat: cap queued unsent data -> less ping spike
+            {KEYS[13], "4096"},  // netdev backlog: fewer drops in bursts
+            {KEYS[14], "4096"}   // somaxconn
         };
         for (String[] ex : extra) {
             if (!sysctl(ex[0]).isEmpty()) plan.add(ex);
@@ -135,7 +144,7 @@ public class RootEngine {
         boolean allOk = true;
         for (String[] step : plan) {
             boolean ok = setSysctl(step[0], step[1]);
-            boolean optional = step[0].equals(KEYS[11]);
+            boolean optional = step[0].equals(KEYS[11]) || step[0].equals(KEYS[13]) || step[0].equals(KEYS[14]);
             log.add(step[0] + " -> " + step[1] + " : " + (ok ? "VERIFIED" : (optional ? "NOT SUPPORTED (kept original)" : "FAILED")));
             if (!ok && !optional) allOk = false;
         }
@@ -144,8 +153,8 @@ public class RootEngine {
             log.addAll(restore(ctx));
             p.edit().putBoolean("boost_active", false).apply();
         } else {
-            p.edit().putBoolean("boost_active", true).apply();
-            log.add("BOOST ACTIVE (verified)");
+            p.edit().putBoolean("boost_active", true).putBoolean("game_mode", gameMode).apply();
+            log.add((gameMode ? "GAME MODE" : "BOOST") + " ACTIVE (verified)");
         }
         return log;
     }
@@ -166,6 +175,56 @@ public class RootEngine {
         boolean ok = "hostname".equals(mode) && hostname.equals(host);
         log.add("Private DNS -> " + hostname + " : " + (ok ? "VERIFIED" : "FAILED (" + mode + "/" + host + ")"));
         if (ok) p.edit().putString("dns_applied", hostname).apply();
+        return log;
+    }
+
+    /** Real DNS resolution check (what games/apps actually need). Returns ms, -1 = failed. */
+    public static long dnsResolveMs(String host) {
+        try {
+            long t0 = System.nanoTime();
+            java.net.InetAddress[] a = java.net.InetAddress.getAllByName(host);
+            if (a.length == 0) return -1;
+            return (System.nanoTime() - t0) / 1_000_000;
+        } catch (Exception e) { return -1; }
+    }
+
+    /** Set Private DNS back to Automatic (opportunistic) and clear any bad hostname.
+     *  This fixes "Failed to retrieve server config" type errors from a broken/off DNS. */
+    public static List<String> dnsAutomatic(Context ctx) {
+        List<String> log = new ArrayList<>();
+        if (!hasRoot()) { log.add("Root NOT AVAILABLE - DNS not changed"); return log; }
+        SharedPreferences p = ctx.getSharedPreferences("xeno_booster", Context.MODE_PRIVATE);
+        if (!p.contains("backup_dns_mode")) {
+            p.edit().putString("backup_dns_mode", sh("settings get global private_dns_mode", true).out.trim())
+                    .putString("backup_dns_host", sh("settings get global private_dns_specifier", true).out.trim()).apply();
+        }
+        sh("settings put global private_dns_mode opportunistic", true);
+        sh("settings delete global private_dns_specifier", true);
+        String mode = sh("settings get global private_dns_mode", true).out.trim();
+        boolean ok = "opportunistic".equals(mode);
+        log.add("Private DNS -> AUTOMATIC : " + (ok ? "VERIFIED" : "FAILED (" + mode + ")"));
+        if (ok) p.edit().remove("dns_applied").apply();
+        return log;
+    }
+
+    /** CLEAR NET: check real resolution; if broken, restore DNS to Automatic and re-check. */
+    public static List<String> clearNet(Context ctx) {
+        List<String> log = new ArrayList<>();
+        long a = dnsResolveMs("one.one.one.one");
+        long b = dnsResolveMs("www.google.com");
+        log.add("DNS resolve one.one.one.one: " + (a < 0 ? "FAILED" : a + " ms")
+                + " | google.com: " + (b < 0 ? "FAILED" : b + " ms"));
+        if (a < 0 && b < 0) {
+            log.add("DNS broken - restoring Private DNS to AUTOMATIC");
+            log.addAll(dnsAutomatic(ctx));
+            try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            long c = dnsResolveMs("www.google.com");
+            log.add("DNS re-check google.com: " + (c < 0 ? "still FAILED (network/signal problem, not DNS setting)" : c + " ms - CLEAR"));
+        } else {
+            log.add("Net CLEAR - DNS resolution OK");
+        }
+        Result flush = sh("ndc resolver clearnetdns 2>/dev/null; echo done", true);
+        log.add("Resolver cache flush: " + (flush.ok() ? "attempted" : "NOT SUPPORTED"));
         return log;
     }
 
