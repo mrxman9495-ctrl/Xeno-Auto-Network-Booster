@@ -52,7 +52,15 @@ public class RootEngine {
         "net.ipv4.tcp_congestion_control",
         "net.ipv4.tcp_window_scaling",
         "net.ipv4.tcp_rmem",
-        "net.ipv4.tcp_wmem"
+        "net.ipv4.tcp_wmem",
+        "net.ipv4.tcp_fastopen",
+        "net.ipv4.tcp_slow_start_after_idle",
+        "net.ipv4.tcp_mtu_probing",
+        "net.ipv4.tcp_sack",
+        "net.ipv4.tcp_timestamps",
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+        "net.core.default_qdisc"
     };
 
     public static String diagnostics() {
@@ -69,6 +77,11 @@ public class RootEngine {
         sb.append("Window scaling: ").append(orNS(sysctl(KEYS[1]))).append('\n');
         sb.append("tcp_rmem: ").append(orNS(sysctl(KEYS[2]))).append('\n');
         sb.append("tcp_wmem: ").append(orNS(sysctl(KEYS[3]))).append('\n');
+        sb.append("tcp_fastopen: ").append(orNS(sysctl(KEYS[4]))).append('\n');
+        sb.append("slow_start_after_idle: ").append(orNS(sysctl(KEYS[5]))).append('\n');
+        sb.append("mtu_probing: ").append(orNS(sysctl(KEYS[6]))).append('\n');
+        sb.append("rmem_max/wmem_max: ").append(orNS(sysctl(KEYS[9]))).append(" / ").append(orNS(sysctl(KEYS[10]))).append('\n');
+        sb.append("default_qdisc: ").append(orNS(sysctl(KEYS[11]))).append('\n');
         Result q = sh("tc qdisc show 2>/dev/null | head -5", true);
         sb.append("Qdisc: ").append(q.ok() && !q.out.isEmpty() ? q.out.replace('\n', ';') : "NOT SUPPORTED / unreadable").append('\n');
         Result dns = sh("getprop net.dns1; getprop net.dns2; settings get global private_dns_mode; settings get global private_dns_specifier", false);
@@ -102,12 +115,29 @@ public class RootEngine {
         else log.add("Window scaling: NOT SUPPORTED");
         if (!sysctl(KEYS[2]).isEmpty()) plan.add(new String[]{KEYS[2], "4096 87380 6291456"});
         if (!sysctl(KEYS[3]).isEmpty()) plan.add(new String[]{KEYS[3], "4096 16384 4194304"});
+        // v1.1 engine: only keys the kernel actually exposes, each verified by read-back.
+        String[][] extra = {
+            {KEYS[4], "3"},   // TCP Fast Open client+server: fewer RTTs opening connections
+            {KEYS[5], "0"},   // do not collapse cwnd after idle (game/app bursts stay fast)
+            {KEYS[6], "1"},   // MTU probing: avoid black-hole stalls on mobile paths
+            {KEYS[7], "1"},   // SACK on
+            {KEYS[8], "1"},   // timestamps on (RTT measurement)
+            {KEYS[9], "16777216"},
+            {KEYS[10], "16777216"}
+        };
+        for (String[] e : extra) {
+            if (!sysctl(e[0]).isEmpty()) plan.add(e);
+            else log.add(e[0] + ": NOT SUPPORTED");
+        }
+        // fq qdisc gives BBR its pacing; only when kernel accepts it (verified, rollback on fail is skipped for qdisc).
+        if (avail.contains("bbr") && !sysctl(KEYS[11]).isEmpty()) plan.add(new String[]{KEYS[11], "fq"});
 
         boolean allOk = true;
         for (String[] step : plan) {
             boolean ok = setSysctl(step[0], step[1]);
-            log.add(step[0] + " -> " + step[1] + " : " + (ok ? "VERIFIED" : "FAILED"));
-            if (!ok) allOk = false;
+            boolean optional = step[0].equals(KEYS[11]);
+            log.add(step[0] + " -> " + step[1] + " : " + (ok ? "VERIFIED" : (optional ? "NOT SUPPORTED (kept original)" : "FAILED")));
+            if (!ok && !optional) allOk = false;
         }
         if (!allOk) {
             log.add("A change failed - rolling back to original settings");
@@ -117,6 +147,41 @@ public class RootEngine {
             p.edit().putBoolean("boost_active", true).apply();
             log.add("BOOST ACTIVE (verified)");
         }
+        return log;
+    }
+
+    /** Apply Android Private DNS (DoT) to a hostname via root; backup + read-back verify. */
+    public static List<String> applyPrivateDns(Context ctx, String hostname) {
+        List<String> log = new ArrayList<>();
+        if (!hasRoot()) { log.add("Root NOT AVAILABLE - DNS not changed"); return log; }
+        SharedPreferences p = ctx.getSharedPreferences("xeno_booster", Context.MODE_PRIVATE);
+        if (!p.contains("backup_dns_mode")) {
+            p.edit().putString("backup_dns_mode", sh("settings get global private_dns_mode", true).out.trim())
+                    .putString("backup_dns_host", sh("settings get global private_dns_specifier", true).out.trim()).apply();
+        }
+        sh("settings put global private_dns_mode hostname", true);
+        sh("settings put global private_dns_specifier " + hostname, true);
+        String mode = sh("settings get global private_dns_mode", true).out.trim();
+        String host = sh("settings get global private_dns_specifier", true).out.trim();
+        boolean ok = "hostname".equals(mode) && hostname.equals(host);
+        log.add("Private DNS -> " + hostname + " : " + (ok ? "VERIFIED" : "FAILED (" + mode + "/" + host + ")"));
+        if (ok) p.edit().putString("dns_applied", hostname).apply();
+        return log;
+    }
+
+    public static List<String> restorePrivateDns(Context ctx) {
+        List<String> log = new ArrayList<>();
+        SharedPreferences p = ctx.getSharedPreferences("xeno_booster", Context.MODE_PRIVATE);
+        if (!hasRoot()) { log.add("Root NOT AVAILABLE - DNS not restored"); return log; }
+        String mode = p.getString("backup_dns_mode", null);
+        if (mode == null) { log.add("No DNS backup - DNS was not changed by this app"); return log; }
+        if (mode.isEmpty() || "null".equals(mode)) sh("settings delete global private_dns_mode", true);
+        else sh("settings put global private_dns_mode " + mode, true);
+        String host = p.getString("backup_dns_host", "");
+        if (host == null || host.isEmpty() || "null".equals(host)) sh("settings delete global private_dns_specifier", true);
+        else sh("settings put global private_dns_specifier " + host, true);
+        p.edit().remove("dns_applied").apply();
+        log.add("Private DNS restored to original (" + mode + ")");
         return log;
     }
 

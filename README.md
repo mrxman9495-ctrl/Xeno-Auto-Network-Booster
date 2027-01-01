@@ -1,4 +1,4 @@
-# XENO AUTO NETWORK BOOSTER v1.0
+# XENO AUTO NETWORK BOOSTER v1.1
 Developer: XENO Technology. Package: com.xeno.networkbooster. Min SDK 30, compile/target SDK 35 (SDK 37 is not available in the CI image yet).
 
 ## What is real
@@ -12,9 +12,15 @@ Developer: XENO Technology. Package: com.xeno.networkbooster. Min SDK 30, compil
 - Optional boot auto-start (Settings) re-applies only a previously approved boost. Optional foreground live-speed notification.
 
 ## What it never does
-No modem firmware, NV item, IMEI or undocumented radio changes. No forced LTE band locking. No fake commands or fake success - unsupported features say NOT SUPPORTED. DNS is diagnostics-only (not silently changed).
+No modem firmware, NV item, IMEI or undocumented radio changes. No forced LTE band locking. No fake commands or fake success - unsupported features say NOT SUPPORTED. DNS: real UDP resolver test (Cloudflare/Google/Quad9/AdGuard); applying fastest Private DNS is a separate root button, backed up, read-back verified, restorable.
 
 ## Install
 Download the APK artifact from GitHub Actions, install it, grant phone/location/notification permissions for signal data, tap START BOOST and approve the KernelSU root prompt.
 
 Note: TCP sysctl tuning helps throughput/latency behaviour on some networks; it cannot create signal or bandwidth that is not there. Restore is always available.
+
+## v1.1 engine
+- Signal fix: permission + GPS-switch status, GRANT button, location settings shortcut, async requestCellInfoUpdate, SignalStrength fallback, EARFCN-to-band mapping, unavailable-value filtering.
+- TCP engine: BBR/CUBIC + fq qdisc (when supported), window scaling, buffers, Fast Open, slow-start-after-idle off, MTU probing, SACK, timestamps, rmem/wmem max - only kernel-exposed keys, each read-back VERIFIED, rollback on failure.
+- Ping server choice (Cloudflare/Google/Quad9/AdGuard); before/after ping logged around boost on the same server.
+- Honest limit: tuning cannot create signal/tower bandwidth; judge by before/after speed test on the same server/network.

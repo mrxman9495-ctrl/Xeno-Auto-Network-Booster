@@ -41,7 +41,11 @@ public class MainActivity extends Activity {
             DIM = Color.rgb(140, 175, 205);
     final Handler handler = new Handler(Looper.getMainLooper());
     SharedPreferences prefs;
-    TextView tvDown, tvUp, tvPing, tvNet, tvSignal, tvBoostStatus, tvTcp, tvTest, tvHistory, tvLogs;
+    TextView tvDown, tvUp, tvPing, tvNet, tvSignal, tvBoostStatus, tvTcp, tvTest, tvHistory, tvLogs, tvDns;
+    Button btnPingServer;
+    static final String[][] PING_SERVERS = {{"Cloudflare", "1.1.1.1"}, {"Google", "8.8.8.8"}, {"Quad9", "9.9.9.9"}, {"AdGuard", "94.140.14.14"}};
+    String pingHost() { return prefs.getString("ping_host", "1.1.1.1"); }
+    String pingName() { for (String[] s : PING_SERVERS) if (s[1].equals(pingHost())) return s[0]; return pingHost(); }
     GraphView graph;
     Button btnBoost;
     final List<LinearLayout> panels = new ArrayList<>();
@@ -137,6 +141,16 @@ public class MainActivity extends Activity {
         speedCard.addView(graph);
         LinearLayout pingCard = card(dash, "PING / JITTER / LOSS");
         tvPing = tv("Measuring…", 16, TXT, false); pingCard.addView(tvPing);
+        btnPingServer = btn("Ping server: " + pingName() + " (" + pingHost() + ") - tap to change", v -> {
+            int cur = 0;
+            for (int i = 0; i < PING_SERVERS.length; i++) if (PING_SERVERS[i][1].equals(pingHost())) cur = i;
+            String[] next = PING_SERVERS[(cur + 1) % PING_SERVERS.length];
+            prefs.edit().putString("ping_host", next[1]).apply();
+            btnPingServer.setText("Ping server: " + next[0] + " (" + next[1] + ") - tap to change");
+            log("Ping server: " + next[0] + " " + next[1]);
+            measurePing();
+        });
+        pingCard.addView(btnPingServer);
         LinearLayout netCard = card(dash, "NETWORK");
         tvNet = tv("…", 16, TXT, false); netCard.addView(tvNet);
         btnBoost = btn(prefs.getBoolean("boost_active", false) ? "■ STOP BOOST / RESTORE" : "▶ START BOOST",
@@ -145,6 +159,10 @@ public class MainActivity extends Activity {
         dash.addView(btnBoost);
         tvBoostStatus = tv(prefs.getBoolean("boost_active", false) ? "Boost: ACTIVE" : "Boost: OFF", 15, BLUE, true);
         dash.addView(tvBoostStatus);
+        LinearLayout honest = card(dash, "HONEST LIMIT");
+        honest.addView(tv("Engine TCP/DNS tuning kore - signal ba tower bandwidth banate pare na. "
+                + "Ping 1000ms+ mane network-ei slow (weak signal/congestion). "
+                + "Boost er age-pore ek-i server-e Speed Test kore compare koro.", 13, DIM, false));
 
         // Boost / TCP
         LinearLayout boost = panels.get(1);
@@ -153,6 +171,14 @@ public class MainActivity extends Activity {
         boost.addView(btn("↻ REFRESH DIAGNOSTICS", v -> refreshTcp()));
         boost.addView(btn("▶ START BOOST (backup + verified apply)", v -> toggleBoost()));
         boost.addView(btn("⟲ RESTORE ORIGINAL SETTINGS", v -> runRestore()));
+        LinearLayout dnsCard = card(boost, "DNS TEST (fastest resolver = page/app khula fast)");
+        tvDns = tv("Tap DNS TEST…", 14, TXT, false); dnsCard.addView(tvDns);
+        boost.addView(btn("▶ DNS TEST", v -> runDnsTest()));
+        boost.addView(btn("⚡ APPLY FASTEST DNS (root, verified)", v -> applyFastestDns()));
+        boost.addView(btn("⟲ RESTORE ORIGINAL DNS", v -> new Thread(() -> {
+            for (String l : RootEngine.restorePrivateDns(this)) log(l);
+            handler.post(() -> Toast.makeText(this, "DNS restored", Toast.LENGTH_SHORT).show());
+        }).start()));
 
         // Speed test
         LinearLayout test = panels.get(2);
@@ -168,6 +194,14 @@ public class MainActivity extends Activity {
         LinearLayout sigCard = card(sig, "SIGNAL ANALYZER");
         tvSignal = tv("…", 16, TXT, false); sigCard.addView(tvSignal);
         sig.addView(btn("↻ REFRESH SIGNAL", v -> refreshSignal()));
+        sig.addView(btn("🔐 GRANT LOCATION + PHONE PERMISSION", v -> requestPerms()));
+        sig.addView(btn("📍 OPEN LOCATION SETTINGS (GPS ON koro)", v -> {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)); }
+            catch (Exception e) { Toast.makeText(this, "Settings khula gelo na", Toast.LENGTH_SHORT).show(); }
+        }));
+        LinearLayout sigHelp = card(sig, "BAND / RSRP NA ASLE");
+        sigHelp.addView(tv("1) GRANT permission dao\n2) Phone-er Location/GPS switch ON rakho\n"
+                + "3) REFRESH SIGNAL chap dao\nTao NOT SUPPORTED asle phone API cell data dicche na - fake number dekhano hobe na.", 13, DIM, false));
 
         // Logs
         LinearLayout logs = panels.get(4);
@@ -202,6 +236,11 @@ public class MainActivity extends Activity {
         refreshSignal(); refreshTcp(); measurePing();
     }
 
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] grants) {
+        super.onRequestPermissionsResult(req, perms, grants);
+        refreshSignal();
+    }
+
     void showPanel(int idx) {
         for (int i = 0; i < panels.size(); i++)
             ((View) panels.get(i).getParent()).setVisibility(i == idx ? View.VISIBLE : View.GONE);
@@ -230,19 +269,55 @@ public class MainActivity extends Activity {
     };
 
     void refreshSignal() {
-        NetInfo n = NetInfo.read(this);
-        String s = "Type: " + n.type + "\nOperator: " + n.operator + "\nBand: " + n.band
-                + "\nRSRP: " + n.rsrp + "\nRSRQ: " + n.rsrq + "\nSINR: " + n.sinr
-                + "\n" + n.ca + (n.wifi.isEmpty() ? "" : "\n" + n.wifi);
-        tvNet.setText(s);
-        tvSignal.setText(s);
+        NetInfo.readAsync(this, n -> {
+            String s = "Type: " + n.type + "\nOperator: " + n.operator + "\nBand: " + n.band
+                    + "\nRSRP: " + n.rsrp + "\nRSRQ: " + n.rsrq + "\nSINR: " + n.sinr
+                    + "\n" + n.ca + "\nDNS: " + n.dnsServers
+                    + (n.wifi.isEmpty() ? "" : "\n" + n.wifi)
+                    + (n.permStatus.isEmpty() ? "" : "\n" + n.permStatus);
+            tvNet.setText(s);
+            tvSignal.setText(s);
+        });
+    }
+
+    void runDnsTest() {
+        tvDns.setText("Testing DNS resolvers (real UDP query)…");
+        new Thread(() -> {
+            List<NetInfo.DnsResult> rs = NetInfo.dnsTest();
+            StringBuilder sb = new StringBuilder();
+            NetInfo.DnsResult best = null;
+            for (NetInfo.DnsResult d : rs) {
+                sb.append(d.name).append(" (").append(d.host).append("): ")
+                  .append(d.ms < 0 ? "unreachable" : String.format(Locale.US, "%.0f ms", d.ms)).append("\n");
+                if (d.ms >= 0 && (best == null || d.ms < best.ms)) best = d;
+            }
+            if (best != null) {
+                sb.append("Fastest: ").append(best.name);
+                prefs.edit().putString("dns_best_host", best.host).putString("dns_best_name", best.name).apply();
+            }
+            String shown = sb.toString();
+            log("DNS test: " + shown.replace('\n', ' '));
+            handler.post(() -> tvDns.setText(shown));
+        }).start();
+    }
+
+    void applyFastestDns() {
+        String host = prefs.getString("dns_best_host", null);
+        if (host == null) { Toast.makeText(this, "Age DNS TEST chap dao", Toast.LENGTH_LONG).show(); runDnsTest(); return; }
+        String dot = host.equals("1.1.1.1") ? "one.one.one.one"
+                : host.equals("8.8.8.8") ? "dns.google"
+                : host.equals("9.9.9.9") ? "dns.quad9.net" : "dns.adguard-dns.com";
+        new Thread(() -> {
+            for (String l : RootEngine.applyPrivateDns(this, dot)) log(l);
+            handler.post(() -> Toast.makeText(this, "Private DNS: " + dot, Toast.LENGTH_LONG).show());
+        }).start();
     }
 
     void measurePing() {
         new Thread(() -> {
-            NetInfo.Ping p = NetInfo.ping("1.1.1.1", 5);
-            String s = p.avg < 0 ? "Ping: unreachable (100% loss)"
-                    : String.format(Locale.US, "Ping: %.0f ms   Jitter: %.0f ms   Loss: %.0f%%", p.avg, p.jitter, p.loss);
+            NetInfo.Ping p = NetInfo.ping(pingHost(), 5);
+            String s = p.avg < 0 ? "Ping: unreachable (100% loss) [" + pingName() + "]"
+                    : String.format(Locale.US, "Ping: %.0f ms   Jitter: %.0f ms   Loss: %.0f%%  [%s]", p.avg, p.jitter, p.loss, pingName());
             handler.post(() -> tvPing.setText(s));
         }).start();
     }
@@ -260,7 +335,11 @@ public class MainActivity extends Activity {
         btnBoost.setEnabled(false);
         tvBoostStatus.setText(active ? "Restoring…" : "Boosting… (root permission may be asked)");
         new Thread(() -> {
+            NetInfo.Ping before = NetInfo.ping(pingHost(), 5);
+            log(String.format(Locale.US, "Ping BEFORE %s: %.0f ms", active ? "restore" : "boost", before.avg));
             List<String> lines = active ? RootEngine.restore(this) : RootEngine.applyBoost(this);
+            NetInfo.Ping after = NetInfo.ping(pingHost(), 5);
+            log(String.format(Locale.US, "Ping AFTER: %.0f ms (same server %s - compare honestly)", after.avg, pingName()));
             for (String l : lines) log(l);
             handler.post(() -> {
                 boolean now = prefs.getBoolean("boost_active", false);
@@ -289,7 +368,7 @@ public class MainActivity extends Activity {
         tvTest.setText("Testing ping…");
         new Thread(() -> {
             try {
-                NetInfo.Ping p = NetInfo.ping("1.1.1.1", 5);
+                NetInfo.Ping p = NetInfo.ping(pingHost(), 5);
                 handler.post(() -> tvTest.setText(String.format(Locale.US,
                         "Ping %.0f ms  Jitter %.0f ms\nDownloading 25 MB from Cloudflare…", p.avg, p.jitter)));
                 double down = downloadTest();
