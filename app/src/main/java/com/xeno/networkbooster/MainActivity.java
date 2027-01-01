@@ -366,7 +366,8 @@ public class MainActivity extends Activity {
         String all = stamp + "  " + s + "\n" + prefs.getString("logs", "");
         if (all.length() > 8000) all = all.substring(0, 8000);
         prefs.edit().putString("logs", all).apply();
-        if (tvLogs != null) handler.post(() -> tvLogs.setText(all));
+        final String shown = all;
+        if (tvLogs != null) handler.post(() -> tvLogs.setText(shown));
     }
 
     @Override protected void onDestroy() {
