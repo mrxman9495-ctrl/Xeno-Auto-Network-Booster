@@ -125,9 +125,9 @@ public class RootEngine {
             {KEYS[9], "16777216"},
             {KEYS[10], "16777216"}
         };
-        for (String[] e : extra) {
-            if (!sysctl(e[0]).isEmpty()) plan.add(e);
-            else log.add(e[0] + ": NOT SUPPORTED");
+        for (String[] ex : extra) {
+            if (!sysctl(ex[0]).isEmpty()) plan.add(ex);
+            else log.add(ex[0] + ": NOT SUPPORTED");
         }
         // fq qdisc gives BBR its pacing; only when kernel accepts it (verified, rollback on fail is skipped for qdisc).
         if (avail.contains("bbr") && !sysctl(KEYS[11]).isEmpty()) plan.add(new String[]{KEYS[11], "fq"});
